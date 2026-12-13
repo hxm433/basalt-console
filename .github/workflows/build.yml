@@ -1,0 +1,43 @@
+name: build
+
+# 推 main 就编一次验证；打 v* 标签就发 Release 并把安装包挂上去。
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 找 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 编译桌面外壳（WebView2 依赖由脚本自己下载）
+        shell: pwsh
+        run: |
+          if (-not (Test-Path console/shell/build-shell.ps1)) { throw "缺 console/shell/build-shell.ps1" }
+          pwsh -ExecutionPolicy Bypass -File console/shell/build-shell.ps1
+
+      - name: 打安装包
+        shell: pwsh
+        run: pwsh -ExecutionPolicy Bypass -File dist/build-installer.ps1
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: BasaltConsole-Setup
+          path: dist/BasaltConsole-Setup-*.exe
+          if-no-files-found: error
+
+      - name: 打标签时发 Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/BasaltConsole-Setup-*.exe
+          generate_release_notes: true

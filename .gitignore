@@ -1,0 +1,21 @@
+# 构建产物
+dist/payload/
+dist/*.zip
+dist/BasaltConsole-Setup-*.exe
+console/update/
+console/*.pyc
+console/__pycache__/
+console/logs/
+console/BasaltConsole.exe
+console/BasaltConsole.exe.config
+console/*.dll
+
+# 运行期数据（用户自己的）
+console/memory.json
+console/python.path
+console/WebView2/
+console/web/data/snapshot.json
+
+# 两个已停用的 Rust 试验工程
+basalt-console/
+console-rs/
