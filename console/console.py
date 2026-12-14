@@ -776,6 +776,34 @@ def flag_defaults(force=False):
     return result
 
 
+def _fast_socket(host, port, timeout):
+    """非阻塞 connect + select：Windows 上带超时的 connect 每次固定多花 15 ms。"""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.setblocking(False)
+        rc = sock.connect_ex((host, port))
+        pending = getattr(errno, "WSAEWOULDBLOCK", errno.EINPROGRESS)
+        if rc not in (0, pending, errno.EINPROGRESS, errno.EALREADY):
+            raise OSError(rc, os.strerror(rc))
+        if rc != 0:
+            try:
+                _, writable, failed = select.select([], [sock], [sock], timeout)
+            except (OSError, ValueError):
+                raise socket.timeout("connect timed out")
+            if failed or not writable:
+                raise socket.timeout("connect timed out")
+            code = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            if code:
+                raise OSError(code, os.strerror(code))
+        sock.setblocking(True)
+        if timeout is not None:
+            sock.settimeout(timeout)
+        return sock
+    except Exception:
+        sock.close()
+        raise
+
+
 class _FastConnection(http.client.HTTPConnection):
     """连本机引擎用的连接：自己走非阻塞 connect + select。
 
@@ -786,30 +814,7 @@ class _FastConnection(http.client.HTTPConnection):
     """
 
     def connect(self):
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            sock.setblocking(False)
-            rc = sock.connect_ex((self.host, self.port))
-            pending = getattr(errno, "WSAEWOULDBLOCK", errno.EINPROGRESS)
-            if rc not in (0, pending, errno.EINPROGRESS, errno.EALREADY):
-                raise OSError(rc, os.strerror(rc))
-            if rc != 0:
-                try:
-                    _, writable, failed = select.select([], [sock], [sock], self.timeout)
-                except (OSError, ValueError):
-                    raise socket.timeout("connect timed out")
-                if failed or not writable:
-                    raise socket.timeout("connect timed out")
-                code = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
-                if code:
-                    raise OSError(code, os.strerror(code))
-            sock.setblocking(True)
-            if self.timeout is not None:
-                sock.settimeout(self.timeout)
-            self.sock = sock
-        except Exception:
-            sock.close()
-            raise
+        self.sock = _fast_socket(self.host, self.port, self.timeout)
 
 
 _ENGINE_ADDR = {"url": "", "host": "", "port": 0}
@@ -1699,15 +1704,199 @@ def state_cached(ttl=1.2):
 #   引擎在线   ~15 ms  → ~0.2 ms
 # 离线时放宽到 4 s 探一次（反正没人应答），一旦有动作（启动/停止/保存）立刻戳醒它。
 _STATE_SNAP = {"data": None, "at": 0.0, "seq": 0, "offline": False}
-_STATE_BODY = {"seq": -1, "path": None, "mt": None, "body": b"", "etag": '""', "gz": b""}
+_STATE_BODY = {"seq": -1, "path": None, "mt": None, "live": -1, "body": b"", "etag": '""', "gz": b""}
 _STATE_LOCK = threading.Lock()
 _STATE_WAKE = threading.Event()
 _LAST_HIT = [0.0]          # 最近一次有界面来取数的时刻：没人看就不用刷
+
+# ── 实时：跟着引擎自己的状态流走 ─────────────────────────────────────
+# 引擎有个 /api/state/stream（SSE）：状态机一变就推一帧，平时最多 1 s 一帧，
+# 而且这一帧就是 /metrics 的完整内容。控制台连上它，等于：
+#   · 引擎一开工 0.1 s 内就知道（原来最快 2 s 才轮到下一轮轮询，短请求整段看不见）
+#   · 省掉轮询里的那次 /metrics（推来的就是同一份数据）
+# 旧的二进制没有这条路由（404/405/501）就退回轮询，行为与从前一致。
+_LIVE = {"data": None, "at": 0.0, "seq": 0, "ok": False, "unsupported": False, "err": ""}
+_LIVE_LOCK = threading.Lock()
+_LIVE_CV = threading.Condition()
+_LIVE_VER = [0]            # 只有"界面上的数字"变了才 +1：界面靠它决定要不要重画
+_LIVE_PAINT = [b""]
+_LIVE_SIG = [None]
+_LIVE_CLIENTS = threading.BoundedSemaphore(6)
+
+
+def _live_sig(live):
+    """一帧里真正会变的那几个数；GPU 温度这类慢慢爬的不算，免得闲着也一直重画。"""
+    s = live.get("slots") or {}
+    return (live.get("state"), live.get("phase"), live.get("tok_s"), live.get("generated"),
+            live.get("prompt_tokens"), live.get("elapsed_s"), live.get("queued"),
+            s.get("active"), s.get("total"), s.get("queue_depth"), live.get("prefill_tok_s_mean"))
+
+
+def _live_paint(frame):
+    """把引擎整帧压成界面要用的那点东西：整帧几十 KB，这一帧约 1 KB。"""
+    live = frame.get("live") or {}
+    hw = frame.get("hardware") or {}
+    gs = hw.get("gpus") or []
+    g0 = gs[0] if gs and isinstance(gs[0], dict) else {}
+    eng = frame.get("engine") or {}
+    hist = frame.get("history") or {}
+    gh = hist.get("gpus") or []
+    spark = {"tok": (hist.get("tok_s") or [])[-60:],
+             "util": ((gh[0] if gh and isinstance(gh[0], dict) else {}).get("util") or [])[-60:]}
+    return {
+        "seq": _LIVE["seq"], "at": round(_LIVE["at"], 3),
+        "live": live,
+        "totals": frame.get("totals") or {},
+        "hardware": {"ram_used": hw.get("ram_used"), "ram_total": hw.get("ram_total"),
+                     "gpus": [{k: g0.get(k) for k in ("index", "mem_used", "mem_total", "util",
+                                                       "temp", "power", "vram_parts")}] if g0 else []},
+        "engine": {k: eng.get(k) for k in ("model", "max_context", "kv", "kv_resident", "spec",
+                                           "expert_slots", "expert_cache_mib", "ram_experts_mib",
+                                           "vram_elastic")},
+        "spark": spark,
+    }
+
+
+def _live_offer(frame):
+    """引擎推来一帧：记下来；数字变了就顺手给浏览器编一帧。"""
+    live = frame.get("live") or {}
+    sig = _live_sig(live)
+    with _LIVE_LOCK:
+        _LIVE.update({"data": frame, "at": time.time(), "seq": _LIVE["seq"] + 1, "ok": True})
+        changed = sig != _LIVE_SIG[0]
+        _LIVE_SIG[0] = sig
+        if changed:
+            _LIVE_PAINT[0] = jdump(_live_paint(frame))
+            _LIVE_VER[0] += 1
+    if changed:
+        with _LIVE_CV:
+            _LIVE_CV.notify_all()
+
+
+def _live_gone():
+    """流断了：先别当"引擎离线"，只是这一帧不再更新；界面要立刻看到的是"流断了"。"""
+    with _LIVE_LOCK:
+        was = _LIVE["ok"]
+        _LIVE["ok"] = False
+        if was:
+            _LIVE_PAINT[0] = jdump({"seq": _LIVE["seq"], "at": round(time.time(), 3),
+                                    "offline": 1})
+            _LIVE_VER[0] += 1
+    if was:
+        with _LIVE_CV:
+            _LIVE_CV.notify_all()
+
+
+def live_recent(max_age=4.0):
+    """最近这一帧还新鲜吗？不新鲜就当没有（引擎卡住 / 流断了都落在这里）。"""
+    with _LIVE_LOCK:
+        return _LIVE["data"] if (_LIVE["ok"] and time.time() - _LIVE["at"] <= max_age) else None
+
+
+class _LineReader:
+    """从裸 socket 按行读：SSE 是一条长连接，走 http.client 会被它自己关掉。
+
+    空行是 SSE 的分帧符，不是结束：读到连接真的断开才返回 None。
+    """
+
+    def __init__(self, sock):
+        self.sock, self.buf = sock, b""
+
+    def line(self):
+        while b"\n" not in self.buf:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                if self.buf:
+                    out, self.buf = self.buf, b""
+                    return out.rstrip(b"\r")
+                return None
+            self.buf += chunk
+        ln, _, self.buf = self.buf.partition(b"\n")
+        return ln.rstrip(b"\r")
+
+
+def live_watch():
+    """常驻：连引擎的状态流，读到一帧就交给 _live_offer；断了就退一步重连。"""
+    wait = 0.5
+    while True:
+        if _LIVE["unsupported"]:
+            time.sleep(5)
+            continue
+        sock = None
+        try:
+            host, port = _engine_addr()
+            sock = _fast_socket(host, port, 3.0)
+            req = ["GET /api/state/stream HTTP/1.0", "Host: %s:%d" % (host, port),
+                   "Accept: text/event-stream", "Cache-Control: no-cache"]
+            if STATE["api_key"]:
+                req.append("Authorization: Bearer " + STATE["api_key"])
+            sock.sendall(("\r\n".join(req) + "\r\n\r\n").encode("ascii"))
+            sock.settimeout(25)
+            rd = _LineReader(sock)
+            code = 0
+            while True:                              # 响应头：状态行 + 若干头 + 空行
+                line = rd.line()
+                if line is None:
+                    break
+                if not line:
+                    break                            # 空行：头结束
+                if line.startswith(b"HTTP/"):
+                    parts = line.split(b" ")
+                    code = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+            if code != 200:
+                if code in (400, 403, 404, 405, 501):
+                    _LIVE["unsupported"] = True      # 这份二进制没有这条路由：别再试，退回轮询
+                raise OSError("state stream: HTTP %d" % code)
+            wait = 0.5
+            _LIVE["err"] = ""
+            while True:
+                line = rd.line()
+                if line is None:
+                    break
+                if line.startswith(b"data:"):
+                    try:
+                        frame = json.loads(line[5:].strip().decode("utf-8", "replace"))
+                    except Exception:
+                        continue
+                    if isinstance(frame, dict) and frame.get("live"):
+                        _live_offer(frame)
+        except Exception as e:
+            _LIVE["err"] = "%s: %s" % (type(e).__name__, e)
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+        _live_gone()
+        time.sleep(wait)
+        wait = min(5.0, wait * 2)
+
+
+def start_live_watch():
+    t = threading.Thread(target=live_watch, name="engine-live", daemon=True)
+    t.start()
+    return t
 
 
 def poke_state():
     """有写操作或用户主动刷新时戳一下：下一轮立刻重取，不等定时。"""
     _STATE_WAKE.set()
+
+
+def _state_with_live(st):
+    """把推来的那一帧里最新的活数盖到快照上：轮询间隔期间界面也能看到当下。"""
+    frame = live_recent()
+    if not st or not frame:
+        return st
+    m = dict(st.get("metrics") or {})
+    for k in ("live", "totals", "hardware", "history"):
+        if frame.get(k) is not None:
+            m[k] = frame[k]
+    out = dict(st)
+    out["metrics"] = m
+    out["live_at"] = round(frame.get("at") or 0.0, 3)
+    return out
 
 
 def state_snapshot():
@@ -1717,7 +1906,7 @@ def state_snapshot():
     if data is None:                      # 首帧：还没有快照，就地算一次
         poke_state()
         return state_cached()
-    return data
+    return _state_with_live(data)
 
 
 def _state_busy(st):
@@ -1792,6 +1981,8 @@ def collect_state():
         "engine_root": _ENGINE.get("root") or "",
         "proc": {"server": server, "engines": engines},
         "fetched_at": time.strftime("%H:%M:%S"),
+        "live_stream": {"ok": _LIVE["ok"], "err": _LIVE["err"],
+                        "unsupported": _LIVE["unsupported"]},
     }
     args = {}
     for p in procs:
@@ -1811,7 +2002,11 @@ def collect_state():
     out["online"] = True
     out["health"] = health
     # 四个接口互不依赖，并行取（引擎侧各自 ~15ms，串起来就是 60ms；并行后取最慢的那一个）
-    want = [("status", "/v1/status"), ("props", "/props"), ("slots", "/slots"), ("metrics", "/metrics")]
+    # metrics 有实时流推着就不用再打接口：推来的那一帧就是它
+    live_frame = live_recent()
+    want = [("status", "/v1/status"), ("props", "/props"), ("slots", "/slots")]
+    if live_frame is None:
+        want.append(("metrics", "/metrics"))
     cached = {}
     jobs = []
     for name, path in want:
@@ -1837,6 +2032,9 @@ def collect_state():
         out[name] = payload if ok2 else {"_error": payload, "_status": st2}
         if name == "props" and ok2:
             _PROPS_CACHE.update({"data": payload, "at": time.time()})
+    if "metrics" not in out:
+        out["metrics"] = live_frame
+        out["live_at"] = round(_LIVE["at"], 3)
 
     # 跟随引擎升级：引擎自己报的版本才作数。它和缓存里的版本不一样，说明二进制换过了
     # （升级、切目录都可能），这里立刻把版本、标志表、默认值全部作废，下一轮重读，
@@ -2083,13 +2281,14 @@ class Handler(BaseHTTPRequestHandler):
                     except OSError:
                         pass
                 seq = _STATE_SNAP["seq"]
+                lv = _LIVE_VER[0]
                 c = _STATE_BODY
-                if c["seq"] != seq or c["path"] != cfgp or c["mt"] != mt or not c["body"]:
+                if c["seq"] != seq or c["live"] != lv or c["path"] != cfgp or c["mt"] != mt or not c["body"]:
                     st = dict(state_snapshot())
                     if cfgp and mt is not None:
                         st["config_mtime"] = mt
                     body = jdump(st)
-                    c.update({"seq": seq, "path": cfgp, "mt": mt, "body": body,
+                    c.update({"seq": seq, "live": lv, "path": cfgp, "mt": mt, "body": body,
                               "etag": '"%s"' % hashlib.blake2b(body, digest_size=9).hexdigest(),
                               "gz": gzip.compress(body, 6)})
                 et = c["etag"]
@@ -2153,9 +2352,45 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": True, "progress": updater.progress(),
                                         "current": APP_VERSION,
                                         "assets_dir": updater.UPDATE_DIR})
+            if path == "/api/live":
+                return self.stream_live()
             self._send(404, {"ok": False, "error": "no route"})
         except Exception as e:
             self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
+
+    def stream_live(self):
+        """把引擎推来的那点活数转给界面：一条长连，变了就发，闲着只发心跳。
+
+        比让界面每 200 ms 来问一趟省得多：没人变就一个字都不写。
+        """
+        if not _LIVE_CLIENTS.acquire(blocking=False):
+            return self._send(503, {"ok": False, "error": "实时连接太多（最多 6 条）"})
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            ver = -1
+            beat = 0.0
+            while True:
+                with _LIVE_CV:
+                    if _LIVE_VER[0] == ver:
+                        _LIVE_CV.wait(8)
+                    changed = _LIVE_VER[0] != ver
+                    frame, ver = _LIVE_PAINT[0], _LIVE_VER[0]
+                if changed and frame:
+                    self.wfile.write(b"data: " + frame + b"\n\n")
+                    beat = time.time()
+                elif time.time() - beat >= 8:
+                    self.wfile.write(b": beat\n\n")
+                    beat = time.time()
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError, ValueError):
+            pass
+        finally:
+            _LIVE_CLIENTS.release()
 
     def do_POST(self):
         if not self._same_origin():
@@ -2413,6 +2648,7 @@ def main():
     os.makedirs(LOG_DIR, exist_ok=True)
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     start_state_worker()          # 后台刷快照，请求路径上不再有 0.4 s 的探活
+    start_live_watch()            # 跟着引擎的状态流走：它一变这边就知道
     print(f"Basalt 控制台：http://{args.host}:{args.port}/")
     print(f"引擎地址：{STATE['engine_url']}")
     print(f"引擎目录：{ENGINE_ROOT}")

@@ -257,11 +257,22 @@ Basalt 推理引擎（当前适配 v0.7.2）的独立桌面控制台：把引擎
 | `/api/logs` 整条代理链路 | 14.9 ms | 1.3 ms |
 | `/api/state` 200 / 304 | 0.89 / 0.61 ms | 0.37 / 0.36 ms |
 | `collect_state()`（4 个引擎接口并行） | 14.5 ms | ~3 ms |
-| 界面看到的最新数字最坏延迟 | ~10 s | ~2 s |
+| 界面看到的最新数字最坏延迟 | ~10 s | **~0.1 s**（推送） |
 | 后端常驻 CPU | 0.26 % 单核 | 0.23–0.47 % 单核 |
 
 快照按 `seq` 缓存序列化结果：同一份快照的 `json.dumps` / blake2b / gzip 各只做一次，
 304 路径不再重复压。
+
+界面上的活数字最后改成了推送，不再靠轮询去追：
+
+- 后端订着引擎自己的 `/api/state/stream`（状态机一变就推一帧，平时 1 s 一帧，这一帧就是
+  `/metrics` 的完整内容），再压成约 2 KB 转给界面（`/api/live`，一条长连，变了才发）；
+- 引擎一开工 0.1 s 内界面就显示「生成中」和实时 tok/s。原来最快也要等下一轮轮询（1–2 s），
+  一两秒就结束的请求整段看不见——这也是「总览页的数字像冻住了」的真正原因：那几张卡以前只在
+  整页重画时更新；
+- 轮询里那次 `/metrics` 省掉了（推来的就是同一份），每轮引擎请求从 4 降到 3；闲时界面这边
+  一个字都不发，只有 8 s 一个心跳；
+- 引擎要是没有这条路由（旧的二进制），自动退回原来的轮询，行为不变。
 
 ## 已验证
 
@@ -270,7 +281,9 @@ Basalt 推理引擎（当前适配 v0.7.2）的独立桌面控制台：把引擎
   接入信息一键复制、20 秒轮询请求数，全程无 JS 异常；
 - 多宽度与三态外观 20 项、多语言文案 22 项、下载源 9 项（直连失败回退镜像、重复点击被拒、
   内容不合法被拒、全源失败、仅直连不走镜像）全过；
-- 真窗口装机实测：客户区 2111×1272，引擎在线、模型已加载。
+- 真窗口装机实测：客户区 2111×1272，引擎在线、模型已加载；
+- 实时推送实测（假引擎每 6 s 来一轮 1.6 s 的生成，不碰真模型）：页面 0.13 s 内把 tok/s 上屏、
+  状态从「空闲」跳到「生成中」；同一时刻 3 s 一轮的轮询整段没看见这次生成。帧只在数字变化时发。
 
 **未实测**：引擎下载 → 安装 → 重启的端到端流程（会真实停掉正在跑的引擎）；引擎在启动
 超过 6 秒之后才退出的识别路径（本机没法稳定复现 OOM）。
@@ -522,11 +535,23 @@ Measured with the engine online and the same fast client (so the measurement's o
 | `/api/logs` end to end | 14.9 ms | 1.3 ms |
 | `/api/state` 200 / 304 | 0.89 / 0.61 ms | 0.37 / 0.36 ms |
 | `collect_state()` (4 engine calls in parallel) | 14.5 ms | ~3 ms |
-| Worst-case staleness of on-screen numbers | ~10 s | ~2 s |
+| Worst-case staleness of on-screen numbers | ~10 s | **~0.1 s** (push) |
 | Backend CPU while idle | 0.26 % of one core | 0.23–0.47 % |
 
 Snapshots are serialized once per `seq`: `json.dumps`, blake2b and gzip each run once per snapshot, and the
 304 path never compresses.
+
+Live numbers on screen are now pushed rather than polled:
+
+- the backend subscribes to the engine's own `/api/state/stream` (a frame on every state change, at most
+  one per second, and each frame *is* the `/metrics` payload). It is trimmed to ~2 KB and forwarded to the
+  UI over `/api/live` — one long connection, silent unless a number changes;
+- a generation shows up on screen within 0.1 s, with a live tok/s. Previously the fastest path waited for
+  the next poll (1–2 s), so anything shorter than that was never seen at all — which is why the cards on
+  the overview page looked frozen: they used to repaint only on a full redraw;
+- the poll no longer asks for `/metrics` (the frame is the same data), so each cycle makes 3 engine calls
+  instead of 4; while idle the UI connection carries nothing but an 8 s heartbeat;
+- an engine without that route (an older binary) falls back to the old polling automatically.
 
 ## Verified
 
@@ -537,6 +562,9 @@ Snapshots are serialized once per `seq`: `json.dumps`, blake2b and gzip each run
 - 20 layout/theme cases, 22 localization cases and 9 download-source cases (mirror fallback, duplicate clicks
   rejected, invalid payload rejected, all sources failing, direct-only never using a mirror).
 - Real installed window: 2111×1272 client area, engine online, model loaded.
+- Live push, measured against a fake engine (a 1.6 s generation every 6 s, real model untouched): tok/s
+  reached the screen within 0.13 s and the state went to "generating"; a 3-second poll never saw that
+  generation at all. Frames go out only when a number changes.
 
 **Not yet verified**: the full engine download → install → restart path (it stops the live engine), and the
 path where the engine exits more than 6 seconds after start (OOM is not reproducible on demand here).

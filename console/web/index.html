@@ -1733,12 +1733,46 @@ function statusNoteHTML(){
   }
   return '';
 }
+/* 引擎的活状态统一成人话：服务端报的是 reading / generating，界面不该原样露出英文。
+   这张表按语言直接给，不再绕词表：状态词短、变体多，逐句对照容易被翻错。 */
+const STNAME={
+ 'zh-CN':{idle:'空闲',reading:'预填充',prefill:'预填充',generating:'生成中',decode:'生成中',loading:'加载中',
+          unloading:'卸载中',sleeping:'休眠',asleep:'休眠',unloaded:'未加载',queued:'排队中',ready:'就绪',busy:'生成中'},
+ en:{idle:'idle',reading:'prefill',prefill:'prefill',generating:'generating',decode:'generating',loading:'loading',
+     unloading:'unloading',sleeping:'asleep',asleep:'asleep',unloaded:'unloaded',queued:'queued',ready:'ready',busy:'generating'},
+ ja:{idle:'待機',reading:'プリフィル',prefill:'プリフィル',generating:'生成中',decode:'生成中',loading:'読み込み中',
+     unloading:'アンロード中',sleeping:'スリープ',asleep:'スリープ',unloaded:'未読み込み',queued:'待ち',ready:'準備完了',busy:'生成中'},
+ ko:{idle:'대기',reading:'프리필',prefill:'프리필',generating:'생성 중',decode:'생성 중',loading:'로딩 중',
+     unloading:'언로드 중',sleeping:'절전',asleep:'절전',unloaded:'미로드',queued:'대기열',ready:'준비됨',busy:'생성 중'},
+ es:{idle:'inactivo',reading:'prellenado',prefill:'prellenado',generating:'generando',decode:'generando',
+     loading:'cargando',unloading:'descargando',sleeping:'dormido',asleep:'dormido',unloaded:'sin cargar',
+     queued:'en cola',ready:'listo',busy:'generando'},
+ fr:{idle:'inactif',reading:'préremplissage',prefill:'préremplissage',generating:'génération',decode:'génération',
+     loading:'chargement',unloading:'déchargement',sleeping:'en veille',asleep:'en veille',unloaded:'non chargé',
+     queued:'en file',ready:'prêt',busy:'génération'},
+ de:{idle:'Leerlauf',reading:'Prefill',prefill:'Prefill',generating:'Generiert',decode:'Generiert',
+     loading:'Lädt',unloading:'Entlädt',sleeping:'Ruhezustand',asleep:'Ruhezustand',unloaded:'Nicht geladen',
+     queued:'In Warteschlange',ready:'Bereit',busy:'Generiert'},
+ pt:{idle:'ocioso',reading:'pré-preenchimento',prefill:'pré-preenchimento',generating:'gerando',decode:'gerando',
+     loading:'carregando',unloading:'descarregando',sleeping:'em repouso',asleep:'em repouso',unloaded:'não carregado',
+     queued:'na fila',ready:'pronto',busy:'gerando'},
+ ru:{idle:'простой',reading:'предзаполнение',prefill:'предзаполнение',generating:'генерация',decode:'генерация',
+     loading:'загрузка',unloading:'выгрузка',sleeping:'сон',asleep:'сон',unloaded:'не загружено',
+     queued:'в очереди',ready:'готово',busy:'генерация'},
+ ar:{idle:'خامل',reading:'تعبئة أولية',prefill:'تعبئة أولية',generating:'جارٍ التوليد',decode:'جارٍ التوليد',
+     loading:'جارٍ التحميل',unloading:'جارٍ الإفراغ',sleeping:'سكون',asleep:'سكون',unloaded:'غير محمَّل',
+     queued:'في الانتظار',ready:'جاهز',busy:'جارٍ التوليد'}
+};
+function stLbl(s){
+  const d=STNAME[LANG]||STNAME['zh-CN'];
+  return d[s]||s||'—';
+}
 function statusRunHTML(){
   const st=S.state||{}, m=st.metrics||{}, e=m.engine||{}, live=m.live||{}, sv=st.status||{}, props=st.props||{};
   return `<div class="sec"><h4>${ic('cpu')}运行状态<span class="r">${esc(sv.engine?('basalt '+sv.engine):'')}</span></h4>
     <dl class="kv">
       <dt>模型</dt><dd title="${esc(props.model_path||'')}">${esc(sv.model||props.model_alias||'—')}</dd>
-      <dt>状态</dt><dd>${esc(live.state||sv.state||'—')}${sv.asleep?'（休眠）':''}</dd>
+      <dt>状态</dt><dd>${esc(stLbl(live.state||sv.state))}${sv.asleep?'（休眠）':''}</dd>
       <dt>上下文</dt><dd>${num(e.max_context)} token</dd>
       <dt>KV 精度</dt><dd>${esc(e.kv||'—')}${e.kv_resident?` · 驻留 ${num(e.kv_resident)}`:''}</dd>
       <dt>槽位</dt><dd>${live.slots?`${live.slots.active}/${live.slots.total} 忙，排队 ${live.queued||0}`:(sv.concurrency?`${sv.concurrency.running}/${sv.concurrency.serving}，排队 ${sv.concurrency.queued}`:'—')}</dd>
@@ -1792,7 +1826,7 @@ function statusKpiHTML(){
   /* 引擎空闲时 live 里没有实时吞吐；用累计耗时算历史均值，保证这一格永远有数可看 */
   const decMean=(tot.written!=null&&tot.decode_ms>0)?tot.written/(tot.decode_ms/1000):null;
   const preMean=(tot.prompt!=null&&tot.prompt_ms>0)?tot.prompt/(tot.prompt_ms/1000):null;
-  const idleLbl={idle:'空闲',busy:'生成中',prefill:'预填中',loading:'加载中',queued:'排队中'}[live.state]||'无实时值';
+  const idleLbl=live.state?stLbl(live.state):'无实时值';
   return `<div class="sec"><h4>${ic('gauge')}关键指标</h4><div class="kpis">
     <div class="kpi wide"><div class="k">${ic('lightning')}解码吞吐</div>
       ${live.tok_s==null
@@ -2954,18 +2988,18 @@ function renderOverview(){
     <div class="body">
     <div class="ovhead">
       <div class="ovb"><i>模型</i><b>${esc(name)}</b></div>
-      <div class="ovb"><i>运行状态</i><b>${esc(({idle:'空闲',prefill:'预填充',decode:'解码中',queued:'排队中',sleeping:'休眠',ready:'就绪'})[live.state]||live.state||(sv.asleep?'休眠':loaded?'就绪':'空闲'))}</b></div>
+      <div class="ovb"><i>运行状态</i><b id="ovState">${esc(stLbl(live.state)||(sv.asleep?'休眠':loaded?'就绪':'空闲'))}</b></div>
       <div class="ovb"><i>上下文</i><b>${ctx?ctx.toLocaleString()+' token':'—'}</b></div>
       <div class="ovb"><i>KV 精度</i><b>${esc(m0.kv||'—')}</b></div>
-      <div class="ovb"><i>槽位</i><b>${(slots.active!=null?slots.active:'—')} 用 / ${(slots.total!=null?slots.total:'—')} 总${slots.queue_depth?'，排队 '+slots.queue_depth:''}</b></div>
+      <div class="ovb"><i>槽位</i><b id="ovSlots">${(slots.active!=null?slots.active:'—')} 用 / ${(slots.total!=null?slots.total:'—')} 总${slots.queue_depth?'，排队 '+slots.queue_depth:''}</b></div>
     </div>
     <div class="engstats" style="margin-top:12px">
       <div class="kpi"><div class="k">${ic('disk')}显存</div><div class="v">${vramUsed!=null?(vramUsed/1024).toFixed(1):'—'}<small>/ ${vramTotal?(vramTotal/1024).toFixed(1):'—'} GiB</small></div>
         ${vramUsed!=null&&vramTotal?bar(vramUsed*100/vramTotal):''}<div class="s">${esc(gpuName)}</div></div>
       <div class="kpi"><div class="k">${ic('memory')}内存</div><div class="v">${ramUsed!=null?ramUsed.toFixed(1):'—'}<small>/ ${ramTotal?ramTotal.toFixed(1):'—'} GiB</small></div>
         ${ramUsed!=null&&ramTotal?bar(ramUsed*100/ramTotal):''}<div class="s">${ramFree!=null?'可用 '+ramFree.toFixed(1)+' GiB':'没有内存数据'}</div></div>
-      <div class="kpi"><div class="k">${ic('chart')}解码速度</div><div class="v">${tps!=null?Math.round(tps):'—'}<small>tok/s</small></div>
-        <div class="s">${tps!=null?'本次运行实测':'空闲时没有吞吐'}</div></div>
+      <div class="kpi"><div class="k">${ic('chart')}解码速度</div><div class="v" id="ovTps">${tps!=null?Math.round(tps):'—'}<small>tok/s</small></div>
+        <div class="s" id="ovTpsSub">${tps!=null?'本次运行实测':'空闲时没有吞吐'}</div></div>
       <div class="kpi"><div class="k">${ic('check')}硬件校验</div><div class="v" style="color:${errs.length?'var(--bad-ink)':'var(--ok-ink)'}">${errs.length?errs.length+' 项':'通过'}</div>
         <div class="s">${errs.length?'保存会被拦下':'可以安全修改引擎参数'}</div></div>
     </div></div></div>`;
@@ -3743,6 +3777,44 @@ for(const n of ['renderNav','renderTop','renderOverview','renderParams','renderS
   window[n]=function(){ const r=f.apply(this,arguments); locSoon(); return r; };
 }
 
+/* ───────── 实时：引擎一变，后端把那几个数推过来（/api/live） ─────────
+   轮询只管"结构"（配置、进程、版本、日志），数字走推送：引擎一开工 0.1 s 内就上屏，
+   一两秒的短请求也不会整段漏掉；闲置时后端一个字都不发。 */
+let liveES=null;
+function startLive(){
+  if(liveES||typeof EventSource==='undefined') return;
+  try{ liveES=new EventSource('/api/live'); }catch(e){ return; }
+  liveES.onmessage=e=>{ try{ applyLive(JSON.parse(e.data)); }catch(_){} };
+}
+function applyLive(l){
+  if(!l||!S.state||!S.state.metrics) return;
+  if(l.offline) return;                    /* 流断了：交给轮询把真实状态带回来 */
+  if(l.at!=null){ if(S.liveAt&&l.at<=S.liveAt) return; S.liveAt=l.at; }
+  const m=S.state.metrics;
+  if(l.live) m.live=l.live;
+  if(l.totals) m.totals=l.totals;
+  if(l.hardware) m.hardware=Object.assign({},m.hardware||{},l.hardware);
+  if(l.engine) m.engine=Object.assign({},m.engine||{},l.engine);
+  patchOverviewLive();
+  if(typeof renderStatus==='function') renderStatus();
+  locSoon();
+}
+/* 总览页会变的那几个数就地改：不整页重画，选中的文字和按钮都不会被打断 */
+function patchOverviewLive(){
+  if(!$('#v-overview')) return;
+  const live=(S.state&&S.state.metrics&&S.state.metrics.live)||{};
+  const tps=live.tok_s==null?null:live.tok_s;
+  const v=$('#ovTps');
+  if(v) v.innerHTML=(tps!=null?Math.round(tps):'—')+'<small>tok/s</small>';
+  const sub=$('#ovTpsSub');
+  if(sub) sub.textContent=(tps!=null?'本次运行实测':'空闲时没有吞吐');
+  const stb=$('#ovState');
+  if(stb){ const nm=live.state?stLbl(live.state):''; if(nm) stb.textContent=nm; }
+  const sl=$('#ovSlots');
+  if(sl){ const s=live.slots||((S.state.status||{}).concurrency)||{};
+    sl.textContent=(s.active!=null?s.active:'—')+' 用 / '+(s.total!=null?s.total:'—')+' 总'+(s.queue_depth?'，排队 '+s.queue_depth:''); }
+}
+
 let pollTimer=null;
 function schedule(ms){ clearTimeout(pollTimer); pollTimer=setTimeout(tick,ms); }
 async function tick(){
@@ -3756,7 +3828,7 @@ async function tick(){
 document.addEventListener('visibilitychange',()=>{
   if(!document.hidden&&S.phase==='data'&&!S.offline){ clearTimeout(pollTimer); tick(); }
 });
-boot().catch(e=>{ S.phase='error'; S.bootErr='启动失败：'+String((e&&e.message)||e); render(); }).then(()=>schedule(1500));
+boot().catch(e=>{ S.phase='error'; S.bootErr='启动失败：'+String((e&&e.message)||e); render(); }).then(()=>{ startLive(); schedule(1500); });
 </script>
 </body>
 </html>
